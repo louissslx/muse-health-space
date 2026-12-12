@@ -1,0 +1,8 @@
+{
+  "description": "A personal health dashboard using Apple Watch data: daily readiness score, body battery, sleep, activity and trends.",
+  "entry": "client/dist/index.html",
+  "name": "健康",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "jian-kang"
+}
