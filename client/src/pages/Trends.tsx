@@ -3,8 +3,12 @@ import { SleepBars, TrendLine, type Point } from "../components/charts";
 import { Card, Empty, Stat } from "../components/ui";
 import {
   addDays,
+  computeSleepScore,
+  dailyLoadSeries,
   dateOf,
+  dateStamp,
   mean,
+  pulledStamp,
   round,
   sleepHours,
   todayLocal,
@@ -12,7 +16,7 @@ import {
   type Derived,
 } from "../lib/model";
 
-type MetricKey = "readiness" | "sleep" | "hrv" | "rhr" | "steps" | "weight";
+type MetricKey = "readiness" | "sleep" | "sleepScore" | "load" | "hrv" | "rhr" | "steps" | "weight";
 const METRICS: {
   key: MetricKey;
   label: string;
@@ -22,6 +26,8 @@ const METRICS: {
 }[] = [
   { key: "readiness", label: "准备指数", color: "#2fd68f", unit: "", digits: 0 },
   { key: "sleep", label: "睡眠", color: "#4da3ff", unit: "h", digits: 1 },
+  { key: "sleepScore", label: "睡眠评分", color: "#a78bfa", unit: "分", digits: 0 },
+  { key: "load", label: "训练负荷", color: "#ff9f43", unit: "", digits: 0 },
   { key: "hrv", label: "HRV", color: "#ff6b6b", unit: "ms", digits: 0 },
   { key: "rhr", label: "静息心率", color: "#f472b6", unit: "bpm", digits: 0 },
   { key: "steps", label: "步数", color: "#f5a623", unit: "步", digits: 0 },
@@ -41,6 +47,11 @@ export function TrendsPage({ data, derived }: { data: Dashboard; derived: Derive
     const put = (date: string, value: number | null) => {
       if (date >= start && value !== null) byDate.set(date, value);
     };
+    // 曲线口径：原始日值不平滑；训练负荷休息日=0、没数据断点
+    // （dailyLoadSeries），其余指标缺失日一律断点不插值。
+    if (metric === "load") {
+      return dailyLoadSeries(data, start, range);
+    }
     if (metric === "readiness") {
       for (const h of derived.readinessHistory) put(h.date, h.score);
     } else if (metric === "sleep") {
@@ -48,6 +59,11 @@ export function TrendsPage({ data, derived }: { data: Dashboard; derived: Derive
         const h = sleepHours(s);
         put(dateOf(s.endAt), h !== null ? round(h, 2) : null);
       }
+    } else if (metric === "sleepScore") {
+      data.sleep.forEach((s, i) => {
+        const score = computeSleepScore(s, data.sleep.slice(0, i + 1));
+        put(dateOf(s.endAt), score?.score ?? null);
+      });
     } else if (metric === "weight") {
       for (const b of data.xunji.body) put(b.date, b.weightKg);
       for (const l of data.bodyLogs) put(l.date, l.weightKg);
@@ -74,10 +90,13 @@ export function TrendsPage({ data, derived }: { data: Dashboard; derived: Derive
   const first = values.length ? values[0] : undefined;
   const avg = mean(values);
   const change = latest !== undefined && first !== undefined ? latest - first : null;
+  const latestPoint = [...points].reverse().find((pt) => pt.value !== null);
 
   return (
     <div className="space-y-3">
-      <Card>
+      <Card
+        stamp={`${dateStamp(latestPoint?.date, 2, "最近数据")} · ${pulledStamp(data.appleSync.updatedAt, "手表拉取")}`}
+      >
         <div className="flex flex-wrap gap-1.5" role="group" aria-label="趋势指标">
           {METRICS.map((m) => (
             <button
@@ -147,8 +166,14 @@ export function TrendsPage({ data, derived }: { data: Dashboard; derived: Derive
                 unit={meta.unit}
                 digits={meta.digits}
                 height={210}
-                refValue={metric === "readiness" ? 70 : undefined}
-                refLabel={metric === "readiness" ? "绿区 70" : undefined}
+                refValue={metric === "readiness" || metric === "sleepScore" ? 70 : undefined}
+                refLabel={
+                  metric === "readiness"
+                    ? "绿区 70"
+                    : metric === "sleepScore"
+                      ? "不错 70"
+                      : undefined
+                }
               />
             )
           ) : (
@@ -162,11 +187,14 @@ export function TrendsPage({ data, derived }: { data: Dashboard; derived: Derive
           )}
         </div>
         <p className="mt-2 text-xs leading-5 text-[var(--faint)]">
-          缺失的日期直接断开，不插值。准备指数为本空间按个人基线回算的历史值。
+          原始日值直连不平滑；缺失日期断开不插值，训练负荷的休息日记 0。准备指数为本空间按个人基线回算的历史值。
         </p>
       </Card>
 
-      <Card title="一句话周报">
+      <Card
+        title="一句话周报"
+        stamp={`${dateStamp(derived.latestDaily?.date, 2, "数据至")} · ${pulledStamp(data.xunji.updatedAt, "训记拉取")}`}
+      >
         <p className="text-[15px] leading-7 text-[var(--text)]">
           {weeklySummary(data, derived)}
         </p>

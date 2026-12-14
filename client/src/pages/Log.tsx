@@ -1,13 +1,29 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "../api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../../server/src/actions";
 
 const FIELDS = actionFields<typeof Actions>();
 import { TrendLine } from "../components/charts";
-import { Card, Empty, PendingXunji, Stat } from "../components/ui";
+import {
+  Bar,
+  Card,
+  Empty,
+  MacroBar,
+  PagedToggle,
+  PendingXunjiCard,
+  Stat,
+  usePaged,
+  xunjiPending,
+} from "../components/ui";
 import {
   addDays,
+  dateStamp,
   fmtDate,
+  latestWeight as latestWeightOf,
+  nutritionOf,
+  pulledStamp,
   round,
   todayLocal,
   type Dashboard,
@@ -44,12 +60,38 @@ export function LogPage({
   bodyError: string;
 }) {
   const [openDay, setOpenDay] = useState<string | null>(null);
+  const [nutritionDate, setNutritionDate] = useState<string | null>(null);
+  const [microsOpen, setMicrosOpen] = useState(false);
+  // 洞察折叠：默认前 3 条，展开状态记住（同步 EnergyOS insightsExpanded）
+  const [insightsExpanded, setInsightsExpanded] = useState(false);
+  useEffect(() => {
+    try {
+      setInsightsExpanded(localStorage.getItem("jiankang-insights-expanded") === "1");
+    } catch {
+      // 存储不可用时保持默认折叠
+    }
+  }, []);
+  const toggleInsights = () => {
+    setInsightsExpanded((v) => {
+      try {
+        localStorage.setItem("jiankang-insights-expanded", v ? "0" : "1");
+      } catch {
+        // 忽略
+      }
+      return !v;
+    });
+  };
+  const foodPaged = usePaged();
+  const bodyPaged = usePaged();
   const [date, setDate] = useState(todayLocal());
   const [weight, setWeight] = useState("");
   const [fat, setFat] = useState("");
   const [formError, setFormError] = useState("");
 
-  const pending = data.xunji.status === "pending" || (data.xunji.status === "refreshing" && !data.xunji.food.length && !data.xunji.body.length);
+  const pending = xunjiPending(
+    data,
+    data.xunji.food.length > 0 || data.xunji.body.length > 0,
+  );
   const latestFood = data.xunji.food[0];
   const foodDaily = latestFood ? data.daily.find((d) => d.date === latestFood.date) : undefined;
   const expenditure =
@@ -60,6 +102,33 @@ export function LogPage({
     latestFood?.calories != null && expenditure !== null
       ? latestFood.calories - expenditure
       : null;
+  const weightInfo = latestWeightOf(data);
+  const nutritionDay =
+    data.xunji.food.find((d) => d.date === nutritionDate) ?? latestFood;
+  const detailDate = openDay ?? nutritionDay?.date ?? null;
+  const foodDetail = useQuery({
+    queryKey: ["foodDetail", detailDate],
+    queryFn: () => api.getFoodDetail({ date: detailDate as string }),
+    enabled: !pending && detailDate !== null,
+  });
+  const mealsFor = (date: string) =>
+    detailDate === date ? (foodDetail.data?.meals ?? []) : [];
+  const nutrition = nutritionDay
+    ? nutritionOf(
+        { ...nutritionDay, meals: mealsFor(nutritionDay.date) },
+        weightInfo?.kg ?? null,
+      )
+    : null;
+  // 近 7 个有记录的日子：平均只按记录日算，没记的日子不按 0 摊。
+  const recentFoodDays = data.xunji.food.slice(0, 7);
+  const avgOf = (pick: (d: (typeof recentFoodDays)[number]) => number | null) => {
+    const vals = recentFoodDays
+      .map(pick)
+      .filter((v): v is number => v !== null);
+    return vals.length
+      ? round(vals.reduce((a, b) => a + b, 0) / vals.length)
+      : null;
+  };
 
   // 体重序列：训记 + 手动，同一天手动优先
   const weightMap = new Map<string, number>();
@@ -103,11 +172,74 @@ export function LogPage({
     setFat("");
   };
 
+  const insights = derived.insights;
+  const shownInsights = insightsExpanded ? insights : insights.slice(0, 3);
+
   return (
     <div className="space-y-3">
-      <Card title="能量平衡">
+      <Card
+        title="洞察"
+        stamp={`${dateStamp(derived.readiness?.date, 2, "数据至")} · ${pulledStamp(data.appleSync.updatedAt, "手表拉取")}`}
+      >
+        <p className="text-xs leading-5 text-[var(--dim)]">
+          行为与次日准备指数的关联（中位数差）。样本不够不给结论，只说关联不说导致。
+        </p>
+        {insights.length === 0 ? (
+          <Empty text="还没有足够记录。手表数据积累几天后，入睡偏晚、力量训练、步数等自动标签会开始出关联。" />
+        ) : (
+          <>
+            <div className="mt-1 divide-y divide-[var(--border)]">
+              {shownInsights.map((ins) => (
+                <div key={ins.key} className="py-3">
+                  <div className="flex items-center gap-2">
+                    <span className="min-w-0 flex-1 truncate text-[15px] font-medium text-[var(--text)]">
+                      {ins.name}
+                    </span>
+                    {ins.effect !== null && ins.tier !== "样本积累中" ? (
+                      <span
+                        className="shrink-0 text-[15px] font-bold tabular-nums"
+                        style={{ color: ins.effect >= 0 ? "#2fd68f" : "#ff6b6b" }}
+                      >
+                        {ins.effect >= 0 ? "+" : ""}
+                        {ins.effect} 分
+                      </span>
+                    ) : null}
+                    <span className="shrink-0 rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] text-[var(--dim)]">
+                      {ins.tier}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-sm leading-6 text-[var(--dim)]">
+                    {ins.tier === "样本积累中" || ins.effect === null
+                      ? `已记录：有 ${ins.yesCount} 天 / 无 ${ins.noCount} 天，凑够 5+5 天出初步关联。`
+                      : `有「${ins.name}」的次日，准备指数中位数${ins.effect >= 0 ? "高" : "低"}约 ${Math.abs(ins.effect)} 分（有 ${ins.yesCount} 天 / 无 ${ins.noCount} 天${ins.ciLow !== null && ins.ciHigh !== null ? `，区间 ${round(ins.ciLow, 1)} ~ ${round(ins.ciHigh, 1)}` : ""}）。`}
+                  </p>
+                  {ins.coOccurNote ? (
+                    <p className="mt-0.5 text-xs leading-5 text-[var(--faint)]">{ins.coOccurNote}</p>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+            {insights.length > 3 ? (
+              <button
+                type="button"
+                onClick={toggleInsights}
+                aria-expanded={insightsExpanded}
+                className="mt-1 flex items-center gap-1 py-1.5 text-sm text-[var(--blue)]"
+              >
+                {insightsExpanded ? "收起" : `展开全部洞察（共 ${insights.length} 条）`}
+                <span aria-hidden="true">{insightsExpanded ? "▴" : "▾"}</span>
+              </button>
+            ) : null}
+          </>
+        )}
+      </Card>
+
+      <Card
+        title="能量平衡"
+        stamp={`${dateStamp(latestFood?.date, 7, "饮食数据")} · ${pulledStamp(data.xunji.updatedAt, "训记拉取")}`}
+      >
         {pending ? (
-          <PendingXunji title={data.xunji.status === "refreshing" ? "训记同步中" : "待接入训记"} message={data.xunji.status === "refreshing" ? "正在拉取饮食与身体数据，好了自动更新。" : data.xunji.message} />
+          <PendingXunjiCard data={data} refreshingText="正在拉取饮食与身体数据，好了自动更新。" />
         ) : latestFood ? (
           <>
             <div className="flex items-baseline justify-between gap-2">
@@ -138,15 +270,178 @@ export function LogPage({
         )}
       </Card>
 
+      {!pending && nutrition && nutritionDay ? (
+        <Card
+          title="饮食营养"
+          stamp={`${dateStamp(nutritionDay.date, 7, "饮食数据")} · ${pulledStamp(data.xunji.updatedAt, "训记拉取")}`}
+          right={
+            <span className="text-xs text-[var(--dim)]">
+              {fmtDate(nutritionDay.date)} · 训记记录
+            </span>
+          }
+        >
+          <MacroBar nutrition={nutrition} />
+          <div className="mt-3 space-y-2.5">
+            {nutrition.macros.map((m) => (
+              <div key={m.key}>
+                <div className="flex items-baseline justify-between text-sm">
+                  <span className="text-[var(--text)]">
+                    <span
+                      className="mr-1.5 inline-block h-2 w-2 rounded-full"
+                      style={{ background: m.color }}
+                    />
+                    {m.label}
+                  </span>
+                  <span className="tabular-nums text-[var(--dim)]">
+                    {m.grams !== null ? `${round(m.grams)}g` : "--"}
+                    {m.kcalShare !== null ? ` · 占热量 ${m.kcalShare}%` : ""}
+                  </span>
+                </div>
+                {m.key === "protein" && nutrition.proteinRange ? (
+                  <>
+                    <div className="mt-1.5">
+                      <Bar
+                        pct={
+                          m.grams !== null
+                            ? (m.grams / nutrition.proteinRange.hi) * 100
+                            : 0
+                        }
+                        color={
+                          nutrition.proteinState === "below"
+                            ? "#f5a623"
+                            : "#2fd68f"
+                        }
+                        height={6}
+                      />
+                    </div>
+                    <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
+                      参考区间 {nutrition.proteinRange.lo}–
+                      {nutrition.proteinRange.hi}g（体重{" "}
+                      {nutrition.proteinRange.weightKg}kg
+                      {weightInfo ? `，${fmtDate(weightInfo.date)}记录` : ""} ×
+                      1.6–2.2g/kg，力量训练常见口径，不是处方）
+                      {weightInfo && weightInfo.date < addDays(todayLocal(), -30)
+                        ? "。体重记录有点旧，更新后区间更准"
+                        : ""}
+                      。
+                    </p>
+                  </>
+                ) : null}
+              </div>
+            ))}
+          </div>
+
+          {foodDetail.isPending && detailDate === nutritionDay.date ? (
+            <p className="mt-4 border-t border-[var(--border)] pt-3 text-sm text-[var(--dim)]">
+              分餐明细加载中…
+            </p>
+          ) : foodDetail.isError && detailDate === nutritionDay.date ? (
+            <p className="mt-4 border-t border-[var(--border)] pt-3 text-sm text-[#ff6b6b]">
+              分餐明细没拉到，汇总数据照常显示；点右上角刷新再看。
+            </p>
+          ) : null}
+          {nutrition.mealGroups.length ? (
+            <div className="mt-4 border-t border-[var(--border)] pt-3">
+              <p className="text-sm font-medium text-[var(--text)]">分餐</p>
+              <div className="mt-2 space-y-2">
+                {nutrition.mealGroups.map((g) => (
+                  <div
+                    key={g.mealType}
+                    className="flex items-baseline justify-between gap-2 text-sm"
+                  >
+                    <span className="text-[var(--text)]">
+                      {g.label}
+                      <span className="ml-2 text-xs text-[var(--faint)]">
+                        {g.items.length} 样
+                      </span>
+                    </span>
+                    <span className="text-right tabular-nums text-[var(--dim)]">
+                      {g.calories !== null ? `${Math.round(g.calories)} 千卡` : "--"}
+                      <span className="ml-2 text-xs">
+                        蛋白 {g.proteinG !== null ? `${round(g.proteinG)}g` : "--"} ·
+                        碳水 {g.carbsG !== null ? `${round(g.carbsG)}g` : "--"} · 脂肪{" "}
+                        {g.fatG !== null ? `${round(g.fatG)}g` : "--"}
+                      </span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          <div className="mt-4 space-y-1.5 border-t border-[var(--border)] pt-3">
+            {nutrition.notes.map((note) => (
+              <p key={note} className="text-sm leading-6 text-[var(--text)]">
+                {note}
+              </p>
+            ))}
+            <p className="text-xs leading-5 text-[var(--faint)]">
+              本地规则提示，只看这天的记录；想结合训练安排问，今日页可以让 Muse 分析。
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setMicrosOpen((v) => !v)}
+            aria-expanded={microsOpen}
+            className="mt-3 flex items-center gap-1 py-1 text-sm text-[var(--blue)]"
+          >
+            微量元素（维生素/矿物质）
+            <span aria-hidden="true">{microsOpen ? "▴" : "▾"}</span>
+          </button>
+          {microsOpen ? (
+            nutrition.micros.length ? (
+              <div className="mt-1 space-y-1.5">
+                {nutrition.micros.map((m) => (
+                  <div
+                    key={m.name}
+                    className="flex justify-between text-sm tabular-nums"
+                  >
+                    <span className="text-[var(--text)]">{m.name}</span>
+                    <span className="text-[var(--dim)]">{m.value}</span>
+                  </div>
+                ))}
+                <p className="text-xs leading-5 text-[var(--faint)]">
+                  来自训记食物营养字段汇总，单位以训记原始字段为准。
+                </p>
+              </div>
+            ) : (
+              <p className="mt-1 text-sm leading-6 text-[var(--dim)]">
+                这天的训记记录只有热量和三大宏量，微量元素没有数据——不按 0 算，也不编。以后同步带上营养字段时这里会自动显示。
+              </p>
+            )
+          ) : null}
+
+          {recentFoodDays.length > 1 ? (
+            <p className="mt-3 border-t border-[var(--border)] pt-3 text-xs leading-5 text-[var(--dim)]">
+              最近 {recentFoodDays.length} 个记录日平均：摄入{" "}
+              {avgOf((d) => d.calories) ?? "--"} 千卡、蛋白{" "}
+              {avgOf((d) => d.proteinG) ?? "--"}g（只按有记录的日子算，没记的不摊成 0）。
+            </p>
+          ) : (
+            <p className="mt-3 border-t border-[var(--border)] pt-3 text-xs leading-5 text-[var(--dim)]">
+              近 90 天只有 {recentFoodDays.length} 天饮食记录，记满几天后这里会出平均摄入。点下方任意一天，营养详情切到那天。
+            </p>
+          )}
+        </Card>
+      ) : null}
+
       {!pending && data.xunji.food.length ? (
-        <Card title="饮食记录">
+        <Card
+          title="饮食记录"
+          stamp={`${dateStamp(latestFood?.date, 7, "最近记录")} · ${pulledStamp(data.xunji.updatedAt, "训记拉取")}`}
+        >
           <div className="divide-y divide-[var(--border)]">
-            {data.xunji.food.slice(0, 14).map((day) => (
+            {data.xunji.food.slice(0, foodPaged.visible).map((day) => (
               <div key={day.date}>
                 <button
                   type="button"
-                  onClick={() => setOpenDay(openDay === day.date ? null : day.date)}
+                  onClick={() => {
+                    setOpenDay(openDay === day.date ? null : day.date);
+                    setNutritionDate(day.date);
+                  }}
                   aria-expanded={openDay === day.date}
+                  aria-label={`看${fmtDate(day.date)}饮食明细与营养`}
                   className="flex w-full items-center justify-between py-3 text-left"
                 >
                   <span className="text-sm font-medium text-[var(--text)]">{fmtDate(day.date)}</span>
@@ -159,8 +454,14 @@ export function LogPage({
                 </button>
                 {openDay === day.date ? (
                   <div className="space-y-1.5 pb-3">
-                    {day.meals.length ? (
-                      day.meals.map((m, i) => (
+                    {foodDetail.isPending ? (
+                      <p className="text-sm text-[var(--dim)]">明细加载中…</p>
+                    ) : foodDetail.isError ? (
+                      <p className="text-sm text-[#ff6b6b]">
+                        明细没拉到，汇总照常显示；刷新再看。
+                      </p>
+                    ) : mealsFor(day.date).length ? (
+                      mealsFor(day.date).map((m, i) => (
                         <div key={i} className="flex items-baseline justify-between gap-2 text-sm">
                           <span className="min-w-0 truncate text-[var(--text)]">
                             <span className="mr-2 text-xs text-[var(--faint)]">{mealName(m)}</span>
@@ -172,8 +473,13 @@ export function LogPage({
                               </span>
                             ) : null}
                           </span>
-                          <span className="shrink-0 tabular-nums text-[var(--dim)]">
+                          <span className="shrink-0 text-right tabular-nums text-[var(--dim)]">
                             {numOf(m.calories) !== null ? `${Math.round(numOf(m.calories) as number)} 千卡` : ""}
+                            {numOf(m.proteinG) !== null ? (
+                              <span className="block text-xs text-[var(--faint)]">
+                                蛋白 {round(numOf(m.proteinG) as number, 1)}g
+                              </span>
+                            ) : null}
                           </span>
                         </div>
                       ))
@@ -185,10 +491,21 @@ export function LogPage({
               </div>
             ))}
           </div>
+          <PagedToggle
+            total={data.xunji.food.length}
+            visible={foodPaged.visible}
+            label="饮食记录"
+            summary={`共 ${data.counts.foodDays} 天有记录，最近 ${latestFood ? fmtDate(latestFood.date) : "--"}${data.counts.foodDays > data.xunji.food.length ? `（页面已载最近 ${data.xunji.food.length} 天）` : ""}`}
+            onMore={foodPaged.showMore}
+            onCollapse={foodPaged.collapse}
+          />
         </Card>
       ) : null}
 
-      <Card title="身体指标">
+      <Card
+        title="身体指标"
+        stamp={`${dateStamp(latestWeight?.date, 30, "体重数据")} · ${pulledStamp(data.xunji.updatedAt, "训记拉取")}`}
+      >
         <div className="grid grid-cols-2 gap-3">
           <Stat
             label="体重"
@@ -246,7 +563,7 @@ export function LogPage({
                 inputMode="decimal"
                 {...FIELDS.addBodyLog.bodyFatPct}
                 aria-label="体脂率百分比"
-                placeholder="20.0"
+                placeholder="22.5"
                 value={fat}
                 onChange={(e) => setFat(e.target.value)}
                 className="mt-1 w-full rounded-xl bg-[var(--surface-2)] px-2.5 py-2 text-sm text-[var(--text)]"
@@ -267,8 +584,9 @@ export function LogPage({
           </button>
         </form>
         {data.bodyLogs.length ? (
+          <>
           <div className="mt-3 divide-y divide-[var(--border)]">
-            {data.bodyLogs.slice(0, 6).map((l) => (
+            {data.bodyLogs.slice(0, bodyPaged.visible).map((l) => (
               <div key={l.id} className="flex items-center justify-between py-2.5 text-sm">
                 <span className="text-[var(--dim)]">{fmtDate(l.date)} 手动</span>
                 <span className="tabular-nums text-[var(--text)]">
@@ -286,12 +604,24 @@ export function LogPage({
               </div>
             ))}
           </div>
+          <PagedToggle
+            total={data.bodyLogs.length}
+            visible={bodyPaged.visible}
+            label="手动记录"
+            summary={`手动记录共 ${data.counts.bodyLogs} 条`}
+            onMore={bodyPaged.showMore}
+            onCollapse={bodyPaged.collapse}
+          />
+          </>
         ) : null}
       </Card>
 
-      <Card title="训记模板">
+      <Card
+        title="训记模板"
+        stamp={pulledStamp(data.xunji.updatedAt, "训记拉取")}
+      >
         {pending ? (
-          <PendingXunji title={data.xunji.status === "refreshing" ? "训记同步中" : "待接入训记"} message={data.xunji.status === "refreshing" ? "正在拉取饮食与身体数据，好了自动更新。" : data.xunji.message} />
+          <PendingXunjiCard data={data} refreshingText="正在拉取饮食与身体数据，好了自动更新。" />
         ) : data.xunji.templates.length ? (
           <div className="flex flex-wrap gap-2">
             {data.xunji.templates.map((t) => (

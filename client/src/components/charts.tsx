@@ -50,7 +50,11 @@ function ChartTooltip({
   );
 }
 
-/** 趋势折线：缺失日期断开，不插值。 */
+/**
+ * 趋势折线 —— 曲线口径（同步 EnergyOS，防复发）：原始日值直连
+ * （linear 直线，禁止平滑曲线）、缺失日期断开不插值、
+ * 休息日由数据层给 0（见 dailyLoadSeries）。右边距收紧拉宽绘图区。
+ */
 export function TrendLine({
   points,
   color,
@@ -70,7 +74,7 @@ export function TrendLine({
 }) {
   return (
     <ResponsiveContainer width="100%" height={height}>
-      <AreaChart data={points} margin={{ top: 8, right: 6, bottom: 0, left: -14 }}>
+      <AreaChart data={points} margin={{ top: 8, right: 2, bottom: 0, left: -16 }}>
         <defs>
           <linearGradient id={`g-${color}`} x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor={color} stopOpacity={0.35} />
@@ -84,7 +88,7 @@ export function TrendLine({
           tickFormatter={(d: string) => fmtDate(d)}
           minTickGap={36}
         />
-        <YAxis {...axisProps} domain={["auto", "auto"]} width={44} />
+        <YAxis {...axisProps} domain={["auto", "auto"]} width={40} />
         <Tooltip content={<ChartTooltip unit={unit} digits={digits} />} />
         {refValue !== undefined ? (
           <ReferenceLine
@@ -99,7 +103,7 @@ export function TrendLine({
           />
         ) : null}
         <Area
-          type="monotone"
+          type="linear"
           dataKey="value"
           stroke={color}
           strokeWidth={2.5}
@@ -125,7 +129,7 @@ export function SleepBars({
 }) {
   return (
     <ResponsiveContainer width="100%" height={height}>
-      <BarChart data={points} margin={{ top: 8, right: 6, bottom: 0, left: -14 }}>
+      <BarChart data={points} margin={{ top: 8, right: 2, bottom: 0, left: -16 }}>
         <CartesianGrid stroke="#26272c" vertical={false} />
         <XAxis
           dataKey="date"
@@ -133,7 +137,7 @@ export function SleepBars({
           tickFormatter={(d: string) => fmtDate(d)}
           minTickGap={36}
         />
-        <YAxis {...axisProps} domain={[0, "auto"]} width={44} unit="h" />
+        <YAxis {...axisProps} domain={[0, "auto"]} width={40} unit="h" />
         <Tooltip content={<ChartTooltip unit="h" digits={1} />} />
         <ReferenceLine
           y={goal}
@@ -165,7 +169,7 @@ export function MiniLine({
       <LineChart data={points} margin={{ top: 4, right: 2, bottom: 2, left: 2 }}>
         <YAxis hide domain={["auto", "auto"]} />
         <Line
-          type="monotone"
+          type="linear"
           dataKey="value"
           stroke={color}
           strokeWidth={2}

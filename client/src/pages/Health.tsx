@@ -1,13 +1,17 @@
 import { MiniLine, SleepBars } from "../components/charts";
-import { Card, Empty, Stat } from "../components/ui";
+import { Bar, Card, Empty, Stat } from "../components/ui";
 import {
+  addDays,
   dateOf,
+  dateStamp,
   fmtDate,
   fmtHours,
   metricStat,
+  pulledStamp,
   round,
   sleepHours,
   timeOf,
+  todayLocal,
   type Dashboard,
   type Derived,
   type MetricStat,
@@ -36,7 +40,7 @@ function MetricCard({
         ? delta < 0
         : delta > 0;
   return (
-    <Card title={title}>
+    <Card title={title} stamp={dateStamp(stat.latestDate, 2, "数据")}>
       <p className="text-3xl font-bold tabular-nums text-[var(--text)]">
         {stat.latest !== null ? stat.latest.toFixed(digits) : "--"}
         <span className="ml-1 text-sm font-normal text-[var(--dim)]">{unit}</span>
@@ -54,7 +58,6 @@ function MetricCard({
         ) : (
           "基线不足"
         )}
-        {stat.latestDate ? ` · ${fmtDate(stat.latestDate)}` : ""}
       </p>
       <div className="mt-2">
         <MiniLine points={stat.series.slice(-30)} color={color} />
@@ -75,10 +78,14 @@ export function HealthPage({
   goalPending: boolean;
 }) {
   const sleep = derived.latestSleep;
-  const sleepPoints = data.sleep.slice(-14).map((s) => ({
-    date: dateOf(s.endAt),
-    value: sleepHours(s) !== null ? round(sleepHours(s) as number, 2) : null,
-  }));
+  // 近 14 天日期轴铺满：没睡/没同步的夜晚留空断开，不拿相邻夜晚冒充
+  const sleepByEnd = new Map(data.sleep.map((s) => [dateOf(s.endAt), s]));
+  const sleepPoints = Array.from({ length: 14 }, (_, i) => {
+    const date = addDays(todayLocal(), i - 13);
+    const night = sleepByEnd.get(date);
+    const h = night ? sleepHours(night) : null;
+    return { date, value: h !== null ? round(h, 2) : null };
+  });
   const vo2 = metricStat(data, (d) => d.vo2Max);
   const anchor = derived.anchorDaily;
 
@@ -86,6 +93,7 @@ export function HealthPage({
     <div className="space-y-3">
       <Card
         title="睡眠"
+        stamp={`${dateStamp(sleep ? dateOf(sleep.endAt) : null, 2, "数据")} · ${pulledStamp(data.appleSync.updatedAt, "手表拉取")}`}
         right={
           sleep ? (
             <span className="text-xs text-[var(--dim)]">
@@ -130,6 +138,65 @@ export function HealthPage({
                 }
               />
             </div>
+            {derived.sleepScore ? (
+              <div className="mt-4 border-t border-[var(--border)] pt-4">
+                <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                  <span className="text-sm font-medium text-[var(--text)]">昨夜睡眠评分</span>
+                  <span
+                    className="text-3xl font-bold tabular-nums"
+                    style={{
+                      color:
+                        derived.sleepScore.score >= 70
+                          ? "#2fd68f"
+                          : derived.sleepScore.score >= 55
+                            ? "#f5a623"
+                            : "#ff6b6b",
+                    }}
+                  >
+                    {derived.sleepScore.score}
+                  </span>
+                  <span className="text-xs text-[var(--dim)]">
+                    {derived.sleepScore.bandLabel} · {derived.sleepScore.ageBandLabel}参照
+                  </span>
+                </div>
+                <div className="mt-3 space-y-3">
+                  {derived.sleepScore.parts.map((p) => (
+                    <div key={p.key}>
+                      <div className="flex items-baseline justify-between gap-2 text-sm">
+                        <span className="text-[var(--text)]">
+                          {p.label}
+                          <span className="ml-1.5 text-xs text-[var(--faint)]">
+                            权重 {p.weight}
+                          </span>
+                        </span>
+                        <span className="font-semibold tabular-nums text-[var(--text)]">
+                          {p.score === null ? "--" : Math.round(p.score)}
+                        </span>
+                      </div>
+                      <div className="mt-1">
+                        <Bar
+                          pct={p.score ?? 0}
+                          color={
+                            p.score === null
+                              ? "#3a3b40"
+                              : p.score >= 70
+                                ? "#2fd68f"
+                                : p.score >= 40
+                                  ? "#f5a623"
+                                  : "#ff6b6b"
+                          }
+                          height={6}
+                        />
+                      </div>
+                      <p className="mt-1 text-xs leading-5 text-[var(--dim)]">{p.detail}</p>
+                    </div>
+                  ))}
+                </div>
+                <p className="mt-3 text-xs leading-5 text-[var(--faint)]">
+                  参照：NSF 成人时长推荐、Ohayon 2004 分期随年龄变化量级。手表分期为估算，非医疗结论。
+                </p>
+              </div>
+            ) : null}
             <div className="mt-4">
               <SleepBars points={sleepPoints} goal={data.sleepGoalHours} />
             </div>
@@ -171,7 +238,7 @@ export function HealthPage({
 
       <Card
         title="日常活动"
-        right={anchor ? <span className="text-xs text-[var(--dim)]">{fmtDate(anchor.date)}</span> : null}
+        stamp={`${dateStamp(anchor?.date, 2, "数据")} · ${pulledStamp(data.appleSync.updatedAt, "手表拉取")}`}
       >
         {anchor ? (
           <div className="grid grid-cols-3 gap-3">

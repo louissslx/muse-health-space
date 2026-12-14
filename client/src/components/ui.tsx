@@ -1,14 +1,24 @@
-import type { ReactNode } from "react";
-import { clamp } from "../lib/model";
+import { useState, type ReactNode } from "react";
+import {
+  clamp,
+  fatigueHuman,
+  round,
+  type Dashboard,
+  type Derived,
+  type Nutrition,
+} from "../lib/model";
 
 export function Card({
   title,
   right,
+  stamp,
   children,
   className = "",
 }: {
   title?: string;
   right?: ReactNode;
+  /** 数据日期/拉取时间标注（旧数据标旧），见 model.dateStamp/pulledStamp */
+  stamp?: string;
   children: ReactNode;
   className?: string;
 }) {
@@ -16,14 +26,147 @@ export function Card({
     <section
       className={`rounded-[var(--radius)] bg-[var(--surface)] p-4 ${className}`}
     >
-      {title ? (
-        <div className="mb-3 flex items-center justify-between gap-2">
-          <h2 className="text-base font-semibold text-[var(--text)]">{title}</h2>
-          {right}
+      {title || stamp ? (
+        <div className="mb-3">
+          <div className="flex items-center justify-between gap-2">
+            {title ? (
+              <h2 className="text-base font-semibold text-[var(--text)]">{title}</h2>
+            ) : (
+              <span />
+            )}
+            {right}
+          </div>
+          {stamp ? (
+            <p className="mt-0.5 text-[11px] leading-4 text-[var(--faint)]">{stamp}</p>
+          ) : null}
         </div>
       ) : null}
       {children}
     </section>
+  );
+}
+
+/**
+ * 长列表分页（同步 EnergyOS 折叠口径）：默认只显汇总（visible=0），
+ * 每次展开 10 条、新到旧，收起回汇总。不许一次展开全部撑长页面。
+ */
+export function usePaged(pageSize = 10) {
+  const [visible, setVisible] = useState(0);
+  return {
+    visible,
+    showMore: () => setVisible((v) => v + pageSize),
+    collapse: () => setVisible(0),
+  };
+}
+
+export function PagedToggle({
+  total,
+  visible,
+  label,
+  summary,
+  onMore,
+  onCollapse,
+}: {
+  total: number;
+  visible: number;
+  label: string;
+  summary?: string;
+  onMore: () => void;
+  onCollapse: () => void;
+}) {
+  if (total === 0) return null;
+  return (
+    <div className="mt-1">
+      {visible === 0 && summary ? (
+        <p className="py-1 text-sm text-[var(--dim)]">{summary}</p>
+      ) : null}
+      <div className="flex items-center gap-4">
+        {visible < total ? (
+          <button
+            type="button"
+            onClick={onMore}
+            aria-expanded={visible > 0}
+            aria-label={`展开${label}，每次10条`}
+            className="flex items-center gap-1 py-1.5 text-sm text-[var(--blue)]"
+          >
+            {visible === 0
+              ? `展开${label}（共 ${total} 条，每次 10 条）`
+              : `再展开 10 条（已显 ${visible}/${total}）`}
+            <span aria-hidden="true">▾</span>
+          </button>
+        ) : null}
+        {visible > 0 ? (
+          <button
+            type="button"
+            onClick={onCollapse}
+            aria-label={`收起${label}`}
+            className="flex items-center gap-1 py-1.5 text-sm text-[var(--dim)]"
+          >
+            收起 <span aria-hidden="true">▴</span>
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/** 三大宏量占比条（今日/日志共用一处实现） */
+export function MacroBar({ nutrition }: { nutrition: Nutrition }) {
+  return (
+    <div>
+      <div
+        className="flex h-2.5 overflow-hidden rounded-full"
+        role="img"
+        aria-label={nutrition.macros
+          .map(
+            (m) =>
+              `${m.label} ${m.grams !== null ? `${round(m.grams)}克` : "无数据"}${m.kcalShare !== null ? `，占热量${m.kcalShare}%` : ""}`,
+          )
+          .join("，")}
+      >
+        {nutrition.macros.map((m) => (
+          <div
+            key={m.key}
+            style={{ width: `${m.kcalShare ?? 0}%`, background: m.color }}
+          />
+        ))}
+      </div>
+      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-[var(--dim)]">
+        {nutrition.macros.map((m) => (
+          <span key={m.key}>
+            <span
+              className="mr-1 inline-block h-2 w-2 rounded-full"
+              style={{ background: m.color }}
+            />
+            {m.label} {m.grams !== null ? `${round(m.grams)}g` : "--"}
+            {m.kcalShare !== null ? ` · ${m.kcalShare}%` : ""}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** 训记待接入/同步中统一判断与文案（各页共用，不再各写一份） */
+export function xunjiPending(data: Dashboard, hasData: boolean): boolean {
+  return (
+    data.xunji.status === "pending" ||
+    (data.xunji.status === "refreshing" && !hasData)
+  );
+}
+export function PendingXunjiCard({
+  data,
+  refreshingText,
+}: {
+  data: Dashboard;
+  refreshingText: string;
+}) {
+  const refreshing = data.xunji.status === "refreshing";
+  return (
+    <PendingXunji
+      title={refreshing ? "训记同步中" : "待接入训记"}
+      message={refreshing ? refreshingText : data.xunji.message}
+    />
   );
 }
 
@@ -143,6 +286,111 @@ export function SegmentBar({
         className="absolute -top-1 h-4.5 w-1 rounded bg-white shadow"
         style={{ left: `calc(${clamp(pct, 0, 100)}% - 2px)`, height: 18 }}
       />
+    </div>
+  );
+}
+
+/** 训练疲劳度人话版（同步 EnergyOS）：结论 + 四档状态条 + 人话指标行，
+ *  专业缩写只放小字。compact 只给结论与状态条（今日页小卡用）。 */
+export function FatigueHuman({
+  fatigue,
+  compact = false,
+}: {
+  fatigue: NonNullable<Derived["fatigue"]>;
+  compact?: boolean;
+}) {
+  const level = fatigueHuman(fatigue.tsb);
+  const labels = ["新鲜", "正常", "疲劳", "过载"];
+  const colors = ["#2fd68f", "#4da3ff", "#f5a623", "#ff6b6b"];
+  const signed = (v: number) => `${v >= 0 ? "+" : ""}${Math.round(v)}`;
+  const rows: { name: string; abbr: string; value: string; explain: string }[] = [
+    {
+      name: "状态余额",
+      abbr: "TSB",
+      value: signed(fatigue.tsb),
+      explain: "正数=新鲜，负数=在吃老本，越负越累",
+    },
+    {
+      name: "近 7 天负荷",
+      abbr: "ATL",
+      value: String(fatigue.atl),
+      explain: "最近一周练得有多狠，涨太快容易累",
+    },
+    {
+      name: "近 42 天体能底子",
+      abbr: "CTL",
+      value: String(fatigue.ctl),
+      explain: "长期积累的体能基础，慢慢涨才是真进步",
+    },
+    ...(fatigue.acwr !== null
+      ? [
+          {
+            name: "负荷比",
+            abbr: "ACWR",
+            value: String(fatigue.acwr),
+            explain: "近 7 天相对平时的倍数，1 左右平稳，明显大于 1 是突然加量",
+          },
+        ]
+      : []),
+  ];
+  return (
+    <div>
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+        <span
+          className={compact ? "text-2xl font-bold" : "text-xl font-bold"}
+          style={{ color: level.color }}
+        >
+          {level.label}
+        </span>
+        <span className="text-sm text-[var(--text)]">{level.conclusion}</span>
+      </div>
+      <div className="mt-3">
+        <div className="flex gap-1" role="img" aria-label={`疲劳状态：${level.label}`}>
+          {colors.map((c, i) => (
+            <div
+              key={i}
+              className="h-2.5 flex-1 rounded"
+              style={{ background: c, opacity: i === level.index ? 1 : 0.25 }}
+            />
+          ))}
+        </div>
+        <div className="mt-1 flex">
+          {labels.map((l, i) => (
+            <span
+              key={l}
+              className="flex-1 text-center text-[11px]"
+              style={{
+                color: i === level.index ? colors[i] : "var(--dim)",
+                fontWeight: i === level.index ? 700 : 400,
+              }}
+            >
+              {l}
+            </span>
+          ))}
+        </div>
+      </div>
+      {compact ? (
+        <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
+          状态余额 {signed(fatigue.tsb)} · 近7天负荷 {fatigue.atl} / 体能底子 {fatigue.ctl}
+        </p>
+      ) : (
+        <div className="mt-3 space-y-2.5">
+          {rows.map((row) => (
+            <div key={row.abbr} className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-sm text-[var(--text)]">
+                  {row.name}
+                  <span className="ml-1.5 text-[11px] text-[var(--faint)]">{row.abbr}</span>
+                </p>
+                <p className="text-xs leading-5 text-[var(--dim)]">{row.explain}</p>
+              </div>
+              <span className="shrink-0 text-base font-semibold tabular-nums text-[var(--text)]">
+                {row.value}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

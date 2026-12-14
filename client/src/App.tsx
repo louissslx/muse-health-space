@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { api } from "./api";
 import { Icon } from "./components/ui";
-import { derive, fmtDateFull, todayLocal } from "./lib/model";
+import { derive, fmtDateFull, pulledStamp, todayLocal } from "./lib/model";
 import { TodayPage } from "./pages/Today";
 import { HealthPage } from "./pages/Health";
 import { LogPage } from "./pages/Log";
@@ -19,9 +19,32 @@ const TABS: { key: Tab; label: string; icon: "today" | "heart" | "log" | "sport"
   { key: "trends", label: "趋势", icon: "trend" },
 ];
 
+const TAB_KEY = "jian-kang-tab";
+const SCROLL_KEY = "jian-kang-scroll";
+
+function storedTab(): Tab {
+  try {
+    const v = sessionStorage.getItem(TAB_KEY);
+    return TABS.some((t) => t.key === v) ? (v as Tab) : "today";
+  } catch {
+    return "today";
+  }
+}
+
 export function App() {
   const queryClient = useQueryClient();
-  const [tab, setTab] = useState<Tab>("today");
+  // 下拉刷新会重载页面：记住当前页签与滚动位置，刷新后回到原处，不跳今日页。
+  const [tab, setTabState] = useState<Tab>(storedTab);
+  const setTab = (t: Tab) => {
+    setTabState(t);
+    try {
+      sessionStorage.setItem(TAB_KEY, t);
+      sessionStorage.removeItem(SCROLL_KEY);
+    } catch {
+      /* 存储不可用时只切页签 */
+    }
+    window.scrollTo({ top: 0 });
+  };
   const [notice, setNotice] = useState("");
   const [bodyError, setBodyError] = useState("");
   const autoRefreshed = useRef(false);
@@ -49,7 +72,10 @@ export function App() {
           : res.message,
       );
     },
-    onError: (e) => setNotice(`刷新失败：${e instanceof Error ? e.message : "请重试"}`),
+    onError: (e) =>
+      setNotice(
+        `刷新没成：${e instanceof Error && e.message ? e.message : "网络或服务暂时不可用"}。页面显示的还是上次同步的数据，过会儿再点一次。`,
+      ),
     onSettled: invalidate,
   });
 
@@ -73,9 +99,72 @@ export function App() {
     onError: (e) => setNotice(`删除失败：${e instanceof Error ? e.message : "请重试"}`),
     onSettled: invalidate,
   });
+  const [dedupeError, setDedupeError] = useState("");
+  const dedupeDecision = useMutation({
+    mutationFn: (v: { pairKey: string; decision: "merged" | "kept" | "clear" }) =>
+      api.setDedupeDecision(v),
+    onSuccess: () => setDedupeError(""),
+    onError: (e) =>
+      setDedupeError(e instanceof Error ? e.message : "去重决定没保存，请重试"),
+    onSettled: invalidate,
+  });
+  const [dedupeSuggestions, setDedupeSuggestions] = useState<
+    { key: string; verdict: "same" | "different" | "unsure"; reason: string }[]
+  >([]);
+  const [judgeError, setJudgeError] = useState("");
+  const judgeDuplicates = useMutation({
+    mutationFn: (
+      groups: { key: string; xunjiText: string; watchText: string; reason: string }[],
+    ) => api.judgeDuplicates({ groups }),
+    onSuccess: (res) => {
+      setJudgeError("");
+      setDedupeSuggestions(res.suggestions);
+    },
+    onError: (e) =>
+      setJudgeError(e instanceof Error ? e.message : "AI 判断失败，请重试"),
+  });
+  const [analyzeError, setAnalyzeError] = useState("");
+  const analyze = useMutation({
+    mutationFn: (v: { question: string; contextText: string }) =>
+      api.analyzeHealth(v),
+    onSuccess: () => setAnalyzeError(""),
+    onError: (e) =>
+      setAnalyzeError(e instanceof Error ? e.message : "分析失败，请重试"),
+    onSettled: invalidate,
+  });
 
   const data = dashboard.data;
   const derived = useMemo(() => (data ? derive(data) : null), [data]);
+
+  // 记录滚动位置；重载（下拉刷新）后数据回来时恢复一次。
+  const scrollRestored = useRef(false);
+  useEffect(() => {
+    let ticking = false;
+    const onScroll = () => {
+      if (ticking) return;
+      ticking = true;
+      requestAnimationFrame(() => {
+        ticking = false;
+        try {
+          sessionStorage.setItem(SCROLL_KEY, String(window.scrollY));
+        } catch {
+          /* 忽略 */
+        }
+      });
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+  useEffect(() => {
+    if (!data || scrollRestored.current) return;
+    scrollRestored.current = true;
+    try {
+      const y = Number(sessionStorage.getItem(SCROLL_KEY));
+      if (Number.isFinite(y) && y > 0) window.scrollTo({ top: y });
+    } catch {
+      /* 忽略 */
+    }
+  }, [data]);
 
   // 首次打开还没有数据时自动拉一次
   useEffect(() => {
@@ -94,30 +183,23 @@ export function App() {
 
   const syncLine = useMemo(() => {
     if (!data) return "";
-    const parts: string[] = [];
-    if (data.appleSync.updatedAt) {
-      const t = new Date(data.appleSync.updatedAt);
-      const fmt = new Intl.DateTimeFormat("zh-CN", {
-        timeZone: "Asia/Shanghai",
-        month: "numeric",
-        day: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-      });
-      parts.push(`手表同步 ${fmt.format(t)}`);
-    }
-    if (data.xunji.status === "connected") parts.push("训记已接入");
-    else if (data.xunji.status === "refreshing") parts.push("训记同步中…");
+    const parts: string[] = [
+      pulledStamp(data.appleSync.updatedAt, "手表拉取"),
+      pulledStamp(data.xunji.updatedAt, "训记拉取"),
+    ];
+    if (data.xunji.status === "refreshing") parts.push("训记同步中…");
     else if (data.xunji.status === "partial") parts.push("训记部分同步");
     else if (data.xunji.status === "pending") parts.push("训记待接入");
+    else if (data.xunji.status === "error") parts.push("训记上次没拉成");
+    if (data.appleSync.status === "error") parts.push("手表上次没拉成");
     return parts.join(" · ");
   }, [data]);
 
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
-      <main className="mx-auto w-full max-w-2xl px-4 pb-32">
+      {/* 底部留白要盖过空间页签栏 + Muse 底栏两层，末尾文字才不被遮挡 */}
+      <main className="mx-auto w-full max-w-2xl px-4 pb-56">
         <header className="flex items-end justify-between gap-3 pb-4 pt-5">
           <div>
             <p className="text-sm text-[var(--dim)]">{fmtDateFull(todayLocal())}</p>
@@ -149,7 +231,8 @@ export function App() {
         ) : null}
 
         {dashboard.isPending ? (
-          <div className="space-y-3" aria-label="加载中">
+          <div className="space-y-3" aria-label="健康数据加载中" aria-busy="true" role="status">
+            <p className="text-sm text-[var(--dim)]">正在加载健康数据…</p>
             <div className="h-36 animate-pulse rounded-[var(--radius)] bg-[var(--surface)]" />
             <div className="h-64 animate-pulse rounded-[var(--radius)] bg-[var(--surface)]" />
             <div className="grid grid-cols-2 gap-3">
@@ -200,7 +283,17 @@ export function App() {
               </p>
             ) : null}
 
-            {tab === "today" ? <TodayPage data={data} derived={derived} /> : null}
+            {tab === "today" ? (
+              <TodayPage
+                data={data}
+                derived={derived}
+                onAnalyze={(v) => analyze.mutate(v)}
+                analyzing={analyze.isPending}
+                analyzeError={analyzeError}
+                onGoSport={() => setTab("sport")}
+                onGoLog={() => setTab("log")}
+              />
+            ) : null}
             {tab === "health" ? (
               <HealthPage
                 data={data}
@@ -219,7 +312,19 @@ export function App() {
                 bodyError={bodyError}
               />
             ) : null}
-            {tab === "sport" ? <SportPage data={data} derived={derived} /> : null}
+            {tab === "sport" ? (
+              <SportPage
+                data={data}
+                derived={derived}
+                onDedupeDecision={(v) => dedupeDecision.mutate(v)}
+                dedupePending={dedupeDecision.isPending}
+                dedupeError={dedupeError}
+                onJudgeDuplicates={(groups) => judgeDuplicates.mutate(groups)}
+                judging={judgeDuplicates.isPending}
+                judgeError={judgeError}
+                suggestions={dedupeSuggestions}
+              />
+            ) : null}
             {tab === "trends" ? <TrendsPage data={data} derived={derived} /> : null}
           </>
         )}

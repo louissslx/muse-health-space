@@ -1,10 +1,32 @@
-import { useState } from "react";
-import { Bar, Card, Empty, Icon, PendingXunji, Ring, SegmentBar, Stat } from "../components/ui";
+import { useEffect, useState, type FormEvent } from "react";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../../server/src/actions";
+
+const FIELDS = actionFields<typeof Actions>();
+import {
+  Bar,
+  Card,
+  Empty,
+  FatigueHuman,
+  Icon,
+  MacroBar,
+  PendingXunjiCard,
+  Ring,
+  SegmentBar,
+  Stat,
+  xunjiPending,
+} from "../components/ui";
 import {
   dateOf,
+  dateStamp,
+  duplicateGroups,
+  fatigueHuman,
   fmtDate,
   fmtHours,
+  latestWeight,
   metricStat,
+  nutritionOf,
+  pulledStamp,
   round,
   sleepHours,
   timeOf,
@@ -15,8 +37,94 @@ import {
 
 const BAND_COLOR = { green: "#2fd68f", yellow: "#f5a623", red: "#ff6b6b" } as const;
 
-export function TodayPage({ data, derived }: { data: Dashboard; derived: Derived }) {
+const QUICK_QUESTIONS = [
+  "综合分析我最近的恢复、睡眠和训练状态，今天该怎么安排？",
+  "结合准备指数和疲劳状态，今天适合练什么？强度和容量怎么安排？",
+  "我最近恢复得怎么样？睡眠有什么要改的？",
+  "结合训练和最近摄入，给我今天的饮食建议，蛋白大概吃多少？",
+];
+
+export function TodayPage({
+  data,
+  derived,
+  onAnalyze,
+  analyzing,
+  analyzeError,
+  onGoSport,
+  onGoLog,
+}: {
+  data: Dashboard;
+  derived: Derived;
+  onAnalyze: (v: { question: string; contextText: string }) => void;
+  analyzing: boolean;
+  analyzeError: string;
+  onGoSport: () => void;
+  onGoLog: () => void;
+}) {
   const [showParts, setShowParts] = useState(false);
+  const [analysisOpen, setAnalysisOpen] = useState(true);
+  const [question, setQuestion] = useState("");
+  const [questionError, setQuestionError] = useState("");
+
+  const contextText = () => {
+    const parts: string[] = [];
+    if (derived.readiness) {
+      parts.push(
+        `准备指数 ${derived.readiness.score}（${derived.readiness.bandLabel}，${fmtDate(derived.readiness.date)}起床）`,
+      );
+    }
+    if (derived.sleepScore) {
+      parts.push(`昨夜睡眠评分 ${derived.sleepScore.score}（${derived.sleepScore.bandLabel}）`);
+    }
+    if (derived.fatigue) {
+      const fh = fatigueHuman(derived.fatigue.tsb);
+      parts.push(
+        `训练疲劳「${fh.label}」：${fh.conclusion}（状态余额 TSB ${derived.fatigue.tsb}，近7天负荷 ATL ${derived.fatigue.atl}，体能底子 CTL ${derived.fatigue.ctl}${derived.fatigue.acwr !== null ? `，负荷比 ${derived.fatigue.acwr}` : ""}）`,
+      );
+    }
+    if (derived.sleepDebt7) {
+      parts.push(`近${derived.sleepDebt7.nights}晚睡眠债务约 ${derived.sleepDebt7.hours}h`);
+    }
+    const pendingDedupe = duplicateGroups(data).filter(
+      (g) => g.status === "pending",
+    ).length;
+    const mergedDedupe = duplicateGroups(data).filter(
+      (g) => g.status === "merged",
+    ).length;
+    if (mergedDedupe || pendingDedupe) {
+      parts.push(
+        `记录去重：训记与手表同场已合并 ${mergedDedupe} 组、待确认 ${pendingDedupe} 组，训练负荷已按一份计算，不要重复计`,
+      );
+    }
+    const food = data.xunji.food[0];
+    const weight = latestWeight(data);
+    if (food) {
+      const n = nutritionOf(food, weight?.kg ?? null);
+      parts.push(
+        `最近饮食 ${fmtDate(food.date)}：${food.calories !== null ? `${Math.round(food.calories)} 千卡` : "热量无数据"}，蛋白 ${food.proteinG !== null ? `${round(food.proteinG)}g` : "--"}${n.proteinRange ? `（按体重 ${n.proteinRange.weightKg}kg 参考 ${n.proteinRange.lo}–${n.proteinRange.hi}g）` : ""}，碳水 ${food.carbsG !== null ? `${round(food.carbsG)}g` : "--"}，脂肪 ${food.fatG !== null ? `${round(food.fatG)}g` : "--"}`,
+      );
+    }
+    return parts.join("；");
+  };
+  const ask = (q: string) => {
+    const trimmed = q.trim();
+    if (!trimmed) {
+      setQuestionError("先写一句想问的，或者点上面的快捷问题");
+      return;
+    }
+    setQuestionError("");
+    onAnalyze({ question: trimmed, contextText: contextText() });
+  };
+  const submitQuestion = (e: FormEvent) => {
+    e.preventDefault();
+    ask(question);
+  };
+  const analysis = data.aiAnalysis;
+  // 新分析出来自动展开；看完可手动收起，只留结论一行。
+  const analysisAt = analysis?.createdAt;
+  useEffect(() => {
+    if (analysisAt) setAnalysisOpen(true);
+  }, [analysisAt]);
   const r = derived.readiness;
   const sleep = derived.latestSleep;
   const anchor = derived.anchorDaily;
@@ -50,14 +158,66 @@ export function TodayPage({ data, derived }: { data: Dashboard; derived: Derived
   const stage = (sec: number | null | undefined) =>
     stageTotal > 0 ? ((sec ?? 0) / stageTotal) * 100 : 0;
 
+  const macroSummary = (() => {
+            if (!latestFood) return null;
+    const weight = latestWeight(data);
+            const n = nutritionOf(latestFood, weight?.kg ?? null);
+            return (
+              <div className="mt-3 border-t border-[var(--border)] pt-3">
+                <MacroBar nutrition={n} />
+                {n.proteinRange && latestFood.proteinG !== null ? (
+                  <p className="mt-1.5 text-xs leading-5 text-[var(--dim)]">
+                    蛋白参考 {n.proteinRange.lo}–{n.proteinRange.hi}g（按体重{" "}
+                    {n.proteinRange.weightKg}kg × 1.6–2.2g/kg）
+                    {n.proteinState === "below"
+                      ? "，这天没吃够"
+                      : n.proteinState === "in"
+                        ? "，这天在区间内"
+                        : "，这天偏高"}
+                    。
+                  </p>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={onGoLog}
+                  aria-label="去日志页看饮食营养详情"
+                  className="mt-2 text-sm text-[var(--blue)]"
+                >
+                  看分餐与营养详情 ›
+                </button>
+              </div>
+            );
+  })();
+
+  const pendingDedupeCount = duplicateGroups(data).filter(
+    (g) => g.status === "pending",
+  ).length;
+
   return (
     <div className="space-y-3">
-      {/* 智能建议 */}
+      {pendingDedupeCount ? (
+        <button
+          type="button"
+          onClick={onGoSport}
+          aria-label={`去运动页确认${pendingDedupeCount}组疑似重复训练`}
+          className="flex w-full items-center justify-between gap-3 rounded-[var(--radius)] border border-[#3d3423] bg-[#211c11] px-4 py-3 text-left"
+        >
+          <span className="text-sm leading-6 text-[#e8c87a]">
+            有 {pendingDedupeCount} 组训记与手表记录疑似同一场训练，负荷已先按一份算，去确认一下。
+          </span>
+          <span className="shrink-0 text-sm font-semibold text-[#e8c87a]">去确认 ›</span>
+        </button>
+      ) : null}
+      {/* 智能建议 + Muse 分析（空间内置推理，不接外部 AI API） */}
       <section className="rounded-[var(--radius)] border border-[#2c2a3d] bg-[#191826] p-4">
         <div className="flex items-center gap-2">
           <Icon name="bolt" size={18} color="#a78bfa" />
           <h2 className="text-base font-semibold text-[#c4b5fd]">智能建议</h2>
         </div>
+        <p className="mt-0.5 text-[11px] leading-4 text-[var(--faint)]">
+          {dateStamp(r?.date, 2, "数据")} · {pulledStamp(data.appleSync.updatedAt, "手表拉取")} ·{" "}
+          {pulledStamp(data.xunji.updatedAt, "训记拉取")}
+        </p>
         <div className="mt-2 space-y-1.5">
           {derived.advice.map((a, i) => (
             <p key={i} className="text-[15px] leading-6 text-[var(--text)]">
@@ -65,11 +225,105 @@ export function TodayPage({ data, derived }: { data: Dashboard; derived: Derived
             </p>
           ))}
         </div>
+
+        <div className="mt-4 border-t border-[#2c2a3d] pt-3">
+          <p className="text-sm font-medium text-[var(--text)]">让 Muse 分析</p>
+          <p className="mt-0.5 text-xs leading-5 text-[var(--dim)]">
+            直接用你空间里的手表与训记数据分析，不用填任何 AI Key。
+          </p>
+          <div className="mt-2.5 flex flex-wrap gap-1.5">
+            {QUICK_QUESTIONS.map((q) => (
+              <button
+                key={q}
+                type="button"
+                disabled={analyzing}
+                onClick={() => ask(q)}
+                className="rounded-full bg-[#232136] px-3 py-1.5 text-left text-[13px] leading-5 text-[#c4b5fd] disabled:opacity-50"
+              >
+                {q.replace("综合分析我最近的恢复、睡眠和训练状态，", "综合分析：")}
+              </button>
+            ))}
+          </div>
+          <form onSubmit={submitQuestion} className="mt-2.5 flex gap-2">
+            <input
+              {...FIELDS.analyzeHealth.question}
+              aria-label="向 Muse 提问"
+              placeholder="问点什么，比如：这周练得够吗？"
+              value={question}
+              onChange={(e) => setQuestion(e.target.value)}
+              className="min-w-0 flex-1 rounded-full bg-[#100f1a] px-4 py-2.5 text-sm text-[var(--text)] placeholder:text-[var(--faint)]"
+            />
+            <button
+              type="submit"
+              disabled={analyzing}
+              className="shrink-0 rounded-full bg-[#a78bfa] px-4 py-2.5 text-sm font-semibold text-[#1a1206] disabled:opacity-50"
+            >
+              {analyzing ? "分析中…" : "分析"}
+            </button>
+          </form>
+          {questionError || analyzeError ? (
+            <p role="alert" className="mt-2 text-sm text-[#ff6b6b]">
+              {questionError || analyzeError}
+            </p>
+          ) : null}
+          {analyzing ? (
+            <p className="mt-3 text-sm text-[var(--dim)]" role="status">
+              Muse 正在看你的睡眠、恢复和训练数据…
+            </p>
+          ) : analysis ? (
+            <div className="mt-3 rounded-2xl bg-[#100f1a] p-3.5">
+              <div className="flex items-start justify-between gap-2">
+                <p className="min-w-0 text-xs leading-5 text-[var(--faint)]">
+                  {new Intl.DateTimeFormat("zh-CN", {
+                    timeZone: "Asia/Shanghai",
+                    month: "numeric",
+                    day: "numeric",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                    hour12: false,
+                  }).format(new Date(analysis.createdAt))}{" "}
+                  · {analysis.question}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setAnalysisOpen((v) => !v)}
+                  aria-expanded={analysisOpen}
+                  aria-label={analysisOpen ? "收起分析" : "展开分析"}
+                  className="flex shrink-0 items-center gap-1 rounded-full bg-[#232136] px-2.5 py-1 text-xs text-[#c4b5fd]"
+                >
+                  {analysisOpen ? "收起" : "展开"}
+                  <span aria-hidden="true">{analysisOpen ? "▴" : "▾"}</span>
+                </button>
+              </div>
+              <p className="mt-1.5 text-[15px] font-medium leading-6 text-[var(--text)]">
+                {analysis.headline}
+              </p>
+              {analysisOpen ? (
+              <>
+              <ul className="mt-2 space-y-1.5">
+                {analysis.points.map((p, i) => (
+                  <li key={i} className="flex gap-2 text-sm leading-6 text-[var(--text)]">
+                    <span className="mt-2.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[#a78bfa]" />
+                    <span>{p}</span>
+                  </li>
+                ))}
+              </ul>
+              {analysis.caution ? (
+                <p className="mt-2.5 rounded-xl bg-[#211c11] px-3 py-2 text-xs leading-5 text-[#e8c87a]">
+                  {analysis.caution}
+                </p>
+              ) : null}
+              </>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
       </section>
 
       {/* 准备指数 */}
       <Card
         title="训练准备度"
+        stamp={`${dateStamp(r?.date, 2, "数据")} · ${pulledStamp(data.appleSync.updatedAt, "手表拉取")}`}
         right={
           r ? (
             <span className="text-xs text-[var(--dim)]">
@@ -143,7 +397,7 @@ export function TodayPage({ data, derived }: { data: Dashboard; derived: Derived
 
       {/* 电能 / 压力 */}
       <div className="grid grid-cols-2 gap-3">
-        <Card title="身体电能">
+        <Card title="身体电能" stamp={dateStamp(derived.latestDaily?.date, 2, "数据")}>
           <p className="text-4xl font-bold tabular-nums text-[var(--text)]">
             {derived.battery ?? "--"}
             <span className="ml-1 text-sm font-normal text-[var(--dim)]">%</span>
@@ -155,7 +409,7 @@ export function TodayPage({ data, derived }: { data: Dashboard; derived: Derived
             起床 {r?.score ?? "--"}，扣掉{anchor ? fmtDate(anchor.date) : ""}活动消耗后估算
           </p>
         </Card>
-        <Card title="压力估算">
+        <Card title="压力估算" stamp={dateStamp(derived.latestDaily?.date, 2, "数据")}>
           <div className="pt-2">
             <SegmentBar
               pct={derived.stress ?? 0}
@@ -173,7 +427,7 @@ export function TodayPage({ data, derived }: { data: Dashboard; derived: Derived
 
       {/* 输出 / 疲劳度 */}
       <div className="grid grid-cols-2 gap-3">
-        <Card title="体能输出">
+        <Card title="体能输出" stamp={dateStamp(derived.latestDaily?.date, 2, "数据")}>
           <p className="text-4xl font-bold tabular-nums text-[var(--text)]">
             {derived.outputPct ?? "--"}
             <span className="ml-1 text-sm font-normal text-[var(--dim)]">%</span>
@@ -187,22 +441,9 @@ export function TodayPage({ data, derived }: { data: Dashboard; derived: Derived
               : "无活动数据"}
           </p>
         </Card>
-        <Card title="训练疲劳度">
+        <Card title="训练疲劳度" stamp={dateStamp(derived.latestDaily?.date, 2, "数据")}>
           {derived.fatigue ? (
-            <>
-              <div className="pt-2">
-                <SegmentBar
-                  pct={((20 - derived.fatigue.tsb) / 40) * 100}
-                  colors={["#4da3ff", "#2fd68f", "#f5a623", "#ff6b6b"]}
-                />
-              </div>
-              <p className="mt-3 text-3xl font-bold tabular-nums text-[var(--blue)]">
-                {derived.fatigue.tsb}
-              </p>
-              <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
-                TSB {derived.fatigue.tsb >= 0 ? "已就绪" : "疲劳累积中"} · ATL {derived.fatigue.atl} / CTL {derived.fatigue.ctl}
-              </p>
-            </>
+            <FatigueHuman fatigue={derived.fatigue} compact />
           ) : (
             <Empty text="无训练负荷数据" />
           )}
@@ -212,6 +453,7 @@ export function TodayPage({ data, derived }: { data: Dashboard; derived: Derived
       {/* 睡眠 */}
       <Card
         title="睡眠"
+        stamp={`${dateStamp(sleep ? dateOf(sleep.endAt) : null, 2, "数据")} · ${pulledStamp(data.appleSync.updatedAt, "手表拉取")}`}
         right={
           sleep ? (
             <span className="text-xs text-[var(--dim)]">
@@ -237,9 +479,24 @@ export function TodayPage({ data, derived }: { data: Dashboard; derived: Derived
             <div className="mt-4 grid grid-cols-3 gap-3">
               <Stat label="睡眠时长" value={fmtHours(sleepHours(sleep))} />
               <Stat
-                label="睡眠质量"
-                value={sleep.qualityScore != null ? String(Math.round(sleep.qualityScore)) : "--"}
-                sub={sleep.efficiency != null ? `效率 ${round(sleep.efficiency, 1)}%` : undefined}
+                label="睡眠评分"
+                value={derived.sleepScore ? String(derived.sleepScore.score) : "--"}
+                sub={
+                  derived.sleepScore
+                    ? derived.sleepScore.bandLabel
+                    : sleep.efficiency != null
+                      ? `效率 ${round(sleep.efficiency, 1)}%`
+                      : undefined
+                }
+                color={
+                  derived.sleepScore
+                    ? derived.sleepScore.score >= 70
+                      ? "#2fd68f"
+                      : derived.sleepScore.score >= 55
+                        ? "#f5a623"
+                        : "#ff6b6b"
+                    : undefined
+                }
               />
               <Stat label="目标时长" value={`${data.sleepGoalHours}h`} sub="健康页可改" />
             </div>
@@ -250,7 +507,10 @@ export function TodayPage({ data, derived }: { data: Dashboard; derived: Derived
       </Card>
 
       {/* 身体指标 */}
-      <Card title="身体指标">
+      <Card
+        title="身体指标"
+        stamp={`${dateStamp([hrv.latestDate, rhr.latestDate, resp.latestDate, spo2.latestDate, temp.latestDate].filter((d): d is string => d !== null).sort().at(-1), 2, "最近数据")} · ${pulledStamp(data.appleSync.updatedAt, "手表拉取")}`}
+      >
         <div className="grid grid-cols-5 gap-2 text-center">
           {[
             { icon: "heart" as const, color: "#ff6b6b", label: "HRV", value: hrv.latest != null ? `${round(hrv.latest)}` : "--", unit: "ms" },
@@ -274,8 +534,11 @@ export function TodayPage({ data, derived }: { data: Dashboard; derived: Derived
       </Card>
 
       {/* 能量平衡 */}
-      <Card title="能量平衡">
-        {data.xunji.status === "pending" || (data.xunji.status === "refreshing" && !data.xunji.food.length) ? (
+      <Card
+        title="能量平衡"
+        stamp={`${dateStamp(latestFood?.date, 7, "饮食数据")} · ${pulledStamp(data.xunji.updatedAt, "训记拉取")}`}
+      >
+        {xunjiPending(data, data.xunji.food.length > 0) ? (
           <>
             <p className="text-sm leading-6 text-[var(--dim)]">
               {expenditure !== null
@@ -284,7 +547,7 @@ export function TodayPage({ data, derived }: { data: Dashboard; derived: Derived
               摄入要等训记饮食接入后才能算平衡。
             </p>
             <div className="mt-3">
-              <PendingXunji title={data.xunji.status === "refreshing" ? "训记同步中" : "待接入训记"} message={data.xunji.status === "refreshing" ? "正在逐日拉取训练与饮食，第一次同步要几分钟，好了自动更新。" : data.xunji.message} />
+              <PendingXunjiCard data={data} refreshingText="正在逐日拉取训练与饮食，第一次同步要几分钟，好了自动更新。" />
             </div>
           </>
         ) : balance !== null && latestFood ? (
@@ -302,20 +565,27 @@ export function TodayPage({ data, derived }: { data: Dashboard; derived: Derived
             <p className="mt-2 text-xs text-[var(--dim)]">
               {fmtDate(latestFood.date)}训记饮食记录日{balance < 0 ? "，热量缺口" : "，热量盈余"}
             </p>
+            {macroSummary}
           </>
         ) : (
-          <Empty
-            text={
-              latestFood
-                ? `${fmtDate(latestFood.date)}摄入 ${Math.round(latestFood.calories ?? 0)} 千卡，当天手表消耗数据不全，算不了平衡。`
-                : "训记近 90 天没有饮食记录，去日志页看看。"
-            }
-          />
+          <>
+            <Empty
+              text={
+                latestFood
+                  ? `${fmtDate(latestFood.date)}摄入 ${Math.round(latestFood.calories ?? 0)} 千卡，当天手表消耗数据不全，算不了平衡；营养结构看下面。`
+                  : "训记近 90 天没有饮食记录，去日志页看看。"
+              }
+            />
+            {macroSummary}
+          </>
         )}
       </Card>
 
       {/* 最近训练 */}
-      <Card title="最近训练">
+      <Card
+        title="最近训练"
+        stamp={`${dateStamp(lastXunji?.date ?? (yesterday[0] ? dateOf(yesterday[0].startAt) : null), 14, "最近一次")} · ${pulledStamp(data.xunji.updatedAt, "训记拉取")}`}
+      >
         {lastXunji ? (
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
